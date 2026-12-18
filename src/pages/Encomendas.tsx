@@ -232,6 +232,8 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
   const [itensFotosExpandidasDossie, setItensFotosExpandidasDossie] = useState<Record<string, boolean>>({});
   const [itemModalDossie, setItemModalDossie] = useState<any | null>(null);
   const [copiadoDossie, setCopiadoDossie] = useState(false);
+  const [limiteExibicaoDossie, setLimiteExibicaoDossie] = useState(120);
+  const dossieRequestIdRef = useRef(0);
 
   const [statsDia, setStatsDia] = useState<{
     lotesHoje: number;
@@ -835,6 +837,7 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
   };
 
   const carregarDossie = async () => {
+    const requestId = ++dossieRequestIdRef.current;
     setLoadingDossie(true);
     const idCondo = idCondominioAtivo || getCondominioAtivoId(usuarioLogado);
 
@@ -846,49 +849,115 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
     }
 
     try {
-      // 1. Tenta carregar os itens de encomendas com moradores usando projeção leve e paginação por range estritamente do condomínio ativo
-      const query = supabase
-        .from('encomendas_itens')
-        .select('id, condominio_id, lote_re_id, morador_id, codigo_rastreio, codigo_barras, destinatario, bloco, unidade, status, local_armazenamento, data_recebimento, data_retirada, operador_entrada, operador_baixa, retirado_por, created_at, foto_etiqueta, assinatura_url, moradores(id, condominio_id, nome, telefone, bloco, unidade)')
-        .eq('condominio_id', idCondo)
-        .order('created_at', { ascending: false })
-        .range(0, 49);
+      const TAMANHO_PAGINA = 1000;
+      const MAX_PAGINAS = 50; // até 50.000 registros com paginação completa
+      let todosItens: any[] = [];
+      let usarFallbackSemJoin = false;
 
-      let { data: itens, error } = await query;
+      for (let pagina = 0; pagina < MAX_PAGINAS; pagina++) {
+        const inicio = pagina * TAMANHO_PAGINA;
+        const fim = inicio + TAMANHO_PAGINA - 1;
 
-      // Fallback seguro se o join com moradores falhar por qualquer motivo
-      if (error || !itens) {
-        console.warn('Fallback simples para encomendas_itens no dossiê:', error?.message);
-        const fallbackQuery = supabase
-          .from('encomendas_itens')
-          .select('id, condominio_id, lote_re_id, morador_id, codigo_rastreio, codigo_barras, destinatario, bloco, unidade, status, local_armazenamento, data_recebimento, data_retirada, operador_entrada, operador_baixa, retirado_por, created_at, foto_etiqueta, assinatura_url')
-          .eq('condominio_id', idCondo)
-          .order('created_at', { ascending: false })
-          .range(0, 49);
-        const fbRes = await fallbackQuery;
-        itens = ((fbRes.data || []) as any[]).map((it: any) => ({ ...it, moradores: null })) as any;
-      }
+        let dadosPagina: any[] | null = null;
 
-      if (itens && itens.length > 0) {
-        // Enriquecer itens com dados de Lote RE e validar morador estritamente por morador_id (sem inventar associação)
-        let lotesDossie: any[] = [];
-        const loteIds = Array.from(new Set(itens.map((it: any) => it.lote_re_id).filter(Boolean)));
-        if (loteIds.length > 0) {
-          try {
-            const { data: lotes } = await supabase
-              .from('lotes_re')
-              .select('id, codigo_re, created_at, entregador_id, operador_id')
-              .in('id', loteIds);
+        if (!usarFallbackSemJoin) {
+          const { data, error } = await supabase
+            .from('encomendas_itens')
+            .select('*, moradores(id, condominio_id, nome, telefone, bloco, unidade)')
+            .eq('condominio_id', idCondo)
+            .order('created_at', { ascending: false })
+            .range(inicio, fim);
 
-            if (lotes && lotes.length > 0) {
-              lotesDossie = lotes;
-            }
-          } catch (errLote) {
-            console.warn('Aviso ao consultar lotes_re:', errLote);
+          if (!error && Array.isArray(data)) {
+            dadosPagina = data;
+          } else {
+            console.warn('Fallback simples para encomendas_itens no dossiê:', error?.message);
+            usarFallbackSemJoin = true;
           }
         }
-        const itensEnriquecidos = itens.map((it: any) =>
-          enriquecerEncomendaComMorador(it, moradores, lotesDossie, condoConfig?.tipo_estrutura)
+
+        if (usarFallbackSemJoin) {
+          const { data: fbData, error: fbError } = await supabase
+            .from('encomendas_itens')
+            .select('*')
+            .eq('condominio_id', idCondo)
+            .order('created_at', { ascending: false })
+            .range(inicio, fim);
+
+          if (fbError) {
+            console.warn('Erro no fallback de encomendas_itens no dossiê:', fbError.message);
+            break;
+          }
+          dadosPagina = (fbData || []).map((it: any) => ({ ...it, moradores: null }));
+        }
+
+        if (!dadosPagina || dadosPagina.length === 0) {
+          break;
+        }
+
+        todosItens = todosItens.concat(dadosPagina);
+
+        if (dadosPagina.length < TAMANHO_PAGINA) {
+          break;
+        }
+      }
+
+      // Fallback legado: se encomendas_itens estiver vazia, consulta tabela legada 'encomendas'
+      if (todosItens.length === 0) {
+        try {
+          const { data: legacyEnc, error: legacyErr } = await supabase
+            .from('encomendas')
+            .select('*')
+            .eq('condominio_id', idCondo)
+            .order('created_at', { ascending: false })
+            .range(0, 999);
+          if (!legacyErr && Array.isArray(legacyEnc) && legacyEnc.length > 0) {
+            todosItens = legacyEnc;
+          }
+        } catch {}
+      }
+
+      if (dossieRequestIdRef.current !== requestId) return;
+
+      if (todosItens.length > 0) {
+        // Carrega lotes_re do condomínio paginados (evita erro de URL longa com .in() em centenas de IDs)
+        let lotesDossie: any[] = [];
+        try {
+          for (let pagina = 0; pagina < 20; pagina++) {
+            const inicio = pagina * TAMANHO_PAGINA;
+            const fim = inicio + TAMANHO_PAGINA - 1;
+            const { data: lotes, error: errLotes } = await supabase
+              .from('lotes_re')
+              .select('id, codigo_re, created_at, entregador_id, operador_id')
+              .eq('condominio_id', idCondo)
+              .range(inicio, fim);
+            if (errLotes || !lotes || lotes.length === 0) break;
+            lotesDossie = lotesDossie.concat(lotes);
+            if (lotes.length < TAMANHO_PAGINA) break;
+          }
+        } catch (errLote) {
+          console.warn('Aviso ao consultar lotes_re no dossiê:', errLote);
+        }
+
+        // Garante lista de moradores carregada para enriquecimento completo
+        let listaMoradoresDossie = moradores;
+        if (!listaMoradoresDossie || listaMoradoresDossie.length === 0) {
+          try {
+            const { data: moradResp } = await supabase
+              .from('moradores')
+              .select('id, condominio_id, nome, bloco, unidade, telefone, status_acesso')
+              .eq('condominio_id', idCondo)
+              .range(0, 4999);
+            if (Array.isArray(moradResp) && moradResp.length > 0) {
+              listaMoradoresDossie = moradResp;
+            }
+          } catch {}
+        }
+
+        if (dossieRequestIdRef.current !== requestId) return;
+
+        const itensEnriquecidos = todosItens.map((it: any) =>
+          enriquecerEncomendaComMorador(it, listaMoradoresDossie || [], lotesDossie, condoConfig?.tipo_estrutura)
         );
         setItensDossie(itensEnriquecidos);
       } else {
@@ -896,9 +965,13 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
       }
     } catch (e) {
       console.warn('Erro ao carregar dossiê:', e);
-      setItensDossie([]);
+      if (dossieRequestIdRef.current === requestId) {
+        setItensDossie([]);
+      }
     } finally {
-      setLoadingDossie(false);
+      if (dossieRequestIdRef.current === requestId) {
+        setLoadingDossie(false);
+      }
     }
   };
 
@@ -906,7 +979,7 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
     if (etapa === '4') {
       carregarDossie();
     }
-  }, [etapa]);
+  }, [etapa, idCondominioAtivo]);
 
   const tocarAlertaSonoro = () => {
     try {
@@ -4367,7 +4440,16 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                   <input
                     type="text"
                     value={buscaDossie}
-                    onChange={(e) => setBuscaDossie(e.target.value)}
+                    onChange={(e) => {
+                      setBuscaDossie(e.target.value);
+                      setLimiteExibicaoDossie(120);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        carregarDossie();
+                      }
+                    }}
                     placeholder={
                       tipoFiltroBuscaDossie === 'unidade'
                         ? (eEstruturaCasas ? "Casa (ex: 01, 14)..." : "Unidade (ex: 101, B2)...")
@@ -4387,8 +4469,10 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                   {/* Botão de Pesquisa DENTRO da barra: só o ícone */}
                   <button
                     type="button"
+                    onClick={carregarDossie}
+                    disabled={loadingDossie}
                     className="absolute right-1 top-1 bottom-1 px-2.5 bg-purple-700 hover:bg-purple-800 text-white rounded-md flex items-center justify-center transition cursor-pointer shadow-xs"
-                    title="Buscar"
+                    title="Buscar e atualizar dossiê"
                   >
                     <Search className="w-3.5 h-3.5" />
                   </button>
@@ -4397,7 +4481,10 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                 {/* Botão de Limpar com o ícone da borracha em vermelho igual baixa */}
                 <button
                   type="button"
-                  onClick={() => setBuscaDossie('')}
+                  onClick={() => {
+                    setBuscaDossie('');
+                    setLimiteExibicaoDossie(120);
+                  }}
                   className={`p-2 rounded-lg transition flex items-center justify-center shrink-0 cursor-pointer border ${
                     buscaDossie
                       ? 'bg-red-50 hover:bg-red-100 text-red-600 border-red-300 shadow-2xs'
@@ -4523,18 +4610,28 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
             </div>
           ) : (
             (() => {
+              const toLocalDateStr = (iso?: string | null) => {
+                if (!iso) return '';
+                const d = new Date(iso);
+                if (isNaN(d.getTime())) return String(iso).slice(0, 10);
+                const y = d.getFullYear();
+                const m = String(d.getMonth() + 1).padStart(2, '0');
+                const day = String(d.getDate()).padStart(2, '0');
+                return `${y}-${m}-${day}`;
+              };
+              const hojeStr = toLocalDateStr(new Date().toISOString());
+
               const itensFiltrados = itensDossie.filter((item) => {
                 // Filtro status
                 if (filtroStatusDossie === 'entregue' && item.status !== 'entregue') return false;
                 if (filtroStatusDossie === 'retido' && item.status === 'entregue') return false;
 
-                // Filtro período
+                // Filtro período (em horário local)
                 if (filtroPeriodoDossie === 'hoje') {
-                  const hojeStr = new Date().toISOString().slice(0, 10);
-                  const dtStr = (item.data_retirada || item.created_at || '').slice(0, 10);
+                  const dtStr = toLocalDateStr(item.data_retirada || item.created_at);
                   if (dtStr !== hojeStr) return false;
                 } else if (filtroPeriodoDossie === 'personalizado') {
-                  const dtStr = (item.data_retirada || item.created_at || '').slice(0, 10);
+                  const dtStr = toLocalDateStr(item.data_retirada || item.created_at);
                   if (dataInicioPersonalizadaDossie && dtStr < dataInicioPersonalizadaDossie) return false;
                   if (dataFimPersonalizadaDossie && dtStr > dataFimPersonalizadaDossie) return false;
                 }
@@ -4542,17 +4639,30 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                 // Filtro texto conforme tipo selecionado (Unidade por padrão)
                 if (buscaDossie.trim()) {
                   const termo = buscaDossie.trim().toLowerCase();
-                  const und = (item.unidade || '').toString().toLowerCase();
-                  const blc = (item.bloco || '').toString().toLowerCase();
-                  const cod = (item.codigo_barras || item.codigo_rastreio || item.rastreio || '').toLowerCase();
-                  const reCod = (item.lotes_re?.codigo_re || '').toLowerCase();
-                  const mor = (item.moradores?.nome || '').toLowerCase();
-                  const ret = (item.retirado_por || '').toLowerCase();
-                  const op = (item.operador_baixa_id || '').toLowerCase();
-                  const loc = (item.local_armazenamento || '').toLowerCase();
+                  const termoSemEspaco = termo.replace(/\s+/g, '');
+                  const und = (item.unidade ?? '').toString().toLowerCase().trim();
+                  const blc = (item.bloco ?? '').toString().toLowerCase().trim();
+                  const comboUnidBloco = `${und}${blc}`;
+                  const comboUnidBlocoEspaco = `${und} ${blc}`;
+                  const comboBlocoUnid = `${blc}${und}`;
+                  const cod = [item.codigo_barras, item.codigo_rastreio, item.rastreio].filter(Boolean).join(' ').toLowerCase();
+                  const reCod = (item.lotes_re?.codigo_re || item.lotes_re?.codigo || '').toLowerCase();
+                  const mor = [item.moradores?.nome, item.destinatario].filter(Boolean).join(' ').toLowerCase();
+                  const ret = (item.retirado_por || '').toString().toLowerCase();
+                  const op = [item.operador_baixa_id, item.operador_baixa, item.operador_baixa_nome, item.operador_entrada].filter(Boolean).join(' ').toLowerCase();
+                  const loc = (item.local_armazenamento || '').toString().toLowerCase();
+                  const obs = (item.observacoes || '').toString().toLowerCase();
 
                   if (tipoFiltroBuscaDossie === 'unidade') {
-                    if (!und.includes(termo)) return false;
+                    const matchUnidade =
+                      saoUnidadesEquivalentes(item.unidade, buscaDossie) ||
+                      saoUnidadesEquivalentes(und, termo) ||
+                      und === termo ||
+                      und.includes(termo) ||
+                      comboUnidBloco.includes(termoSemEspaco) ||
+                      comboUnidBlocoEspaco.includes(termo) ||
+                      comboBlocoUnid.includes(termoSemEspaco);
+                    if (!matchUnidade) return false;
                   } else if (tipoFiltroBuscaDossie === 'nome') {
                     if (!mor.includes(termo)) return false;
                   } else if (tipoFiltroBuscaDossie === 'rastreio') {
@@ -4562,7 +4672,18 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                   } else if (tipoFiltroBuscaDossie === 'retirante') {
                     if (!ret.includes(termo)) return false;
                   } else {
-                    const match = und.includes(termo) || blc.includes(termo) || cod.includes(termo) || reCod.includes(termo) || mor.includes(termo) || ret.includes(termo) || op.includes(termo) || loc.includes(termo);
+                    const match =
+                      saoUnidadesEquivalentes(item.unidade, buscaDossie) ||
+                      und.includes(termo) ||
+                      blc.includes(termo) ||
+                      comboUnidBloco.includes(termoSemEspaco) ||
+                      cod.includes(termo) ||
+                      reCod.includes(termo) ||
+                      mor.includes(termo) ||
+                      ret.includes(termo) ||
+                      op.includes(termo) ||
+                      loc.includes(termo) ||
+                      obs.includes(termo);
                     if (!match) return false;
                   }
                 }
@@ -4578,31 +4699,45 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                 );
               }
 
-              return (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {itensFiltrados.map((item) => {
-                    const estaEntregue = item.status === 'entregue';
-                    const rastreioExibicao = item.codigo_barras || item.codigo_rastreio || item.rastreio || (item.lotes_re?.codigo_re ? `Lote ${item.lotes_re.codigo_re}` : null);
-                    const fotosAbertas = Boolean(itensFotosExpandidasDossie[item.id]);
+              const temBuscaAtiva = Boolean(buscaDossie.trim());
+              const itensVisiveis = temBuscaAtiva
+                ? itensFiltrados
+                : itensFiltrados.slice(0, limiteExibicaoDossie);
+              const faltamExibir = itensFiltrados.length - itensVisiveis.length;
 
-                    return (
-                      <div 
-                        key={item.id} 
-                        className={`bg-white rounded-xl border p-2.5 sm:p-3 shadow-2xs space-y-2 transition hover:shadow-xs ${
-                          estaEntregue ? 'border-emerald-200' : 'border-amber-200'
-                        }`}
-                      >
-                        {/* Cabeçalho do Card Compacto */}
-                        <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-1.5">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
-                                {formatarIdentificacaoUnidade(item.unidade, item.bloco, condoConfig?.tipo_estrutura)}
-                              </span>
-                              <span className="text-[11px] text-slate-500 truncate max-w-[140px]">
-                                ({item.moradores?.nome || 'Destinatário não identificado'})
-                              </span>
-                            </div>
+              return (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-semibold text-slate-500">
+                    <span>
+                      Exibindo <strong className="text-slate-800">{itensVisiveis.length}</strong> de{' '}
+                      <strong className="text-purple-800">{itensFiltrados.length}</strong> registro(s) encontrado(s)
+                      {itensDossie.length > itensFiltrados.length ? ` (total no histórico: ${itensDossie.length})` : ''}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {itensVisiveis.map((item) => {
+                      const estaEntregue = item.status === 'entregue';
+                      const rastreioExibicao = item.codigo_barras || item.codigo_rastreio || item.rastreio || (item.lotes_re?.codigo_re ? `Lote ${item.lotes_re.codigo_re}` : null);
+                      const fotosAbertas = Boolean(itensFotosExpandidasDossie[item.id]);
+
+                      return (
+                        <div 
+                          key={item.id} 
+                          className={`bg-white rounded-xl border p-2.5 sm:p-3 shadow-2xs space-y-2 transition hover:shadow-xs ${
+                            estaEntregue ? 'border-emerald-200' : 'border-amber-200'
+                          }`}
+                        >
+                          {/* Cabeçalho do Card Compacto */}
+                          <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-1.5">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-extrabold text-slate-900 text-xs sm:text-sm">
+                                  {formatarIdentificacaoUnidade(item.unidade, item.bloco, condoConfig?.tipo_estrutura)}
+                                </span>
+                                <span className="text-[11px] text-slate-500 truncate max-w-[140px]">
+                                  ({item.moradores?.nome || item.destinatario || 'Destinatário não identificado'})
+                                </span>
+                              </div>
 
                             <div className="flex items-center gap-1 mt-0.5 flex-wrap text-[10px]">
                               {rastreioExibicao ? (
@@ -4760,8 +4895,8 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                                 const msg = `📦 *COMPROVANTE DE ENTREGA DE ENCOMENDA - INFPORT*\n` +
                                   `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
                                   `🏢 *Unidade:* ${formatarIdentificacaoUnidade(item.unidade, item.bloco, condoConfig?.tipo_estrutura)}\n` +
-                                  `👤 *Destinatário Cadastrado:* ${item.moradores?.nome || 'Destinatário não identificado'}\n` +
-                                  `🏷️ *Código de Rastreio:* ${item.codigo_barras || 'S/ Código'}\n` +
+                                  `👤 *Destinatário Cadastrado:* ${item.moradores?.nome || item.destinatario || 'Destinatário não identificado'}\n` +
+                                  `🏷️ *Código de Rastreio:* ${item.codigo_barras || item.codigo_rastreio || 'S/ Código'}\n` +
                                   `✅ *Status:* ENTREGUE COM SUCESSO\n` +
                                   `👤 *Retirado Por:* ${item.retirado_por}\n` +
                                   `📅 *Data e Hora da Baixa:* ${dataStr}\n` +
@@ -4782,6 +4917,25 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                       </div>
                     );
                   })}
+                  </div>
+                  {faltamExibir > 0 && (
+                    <div className="flex items-center justify-center gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setLimiteExibicaoDossie(prev => prev + 120)}
+                        className="px-4 py-2 bg-purple-50 hover:bg-purple-100 text-purple-900 border border-purple-200 rounded-xl text-xs font-bold transition cursor-pointer"
+                      >
+                        Carregar mais (+{Math.min(120, faltamExibir)} de {faltamExibir} restantes)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLimiteExibicaoDossie(itensFiltrados.length)}
+                        className="px-4 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold transition cursor-pointer"
+                      >
+                        Mostrar todos ({itensFiltrados.length})
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })()
@@ -4811,7 +4965,7 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                 Encomenda {formatarIdentificacaoUnidade(itemModalDossie.unidade, itemModalDossie.bloco, condoConfig?.tipo_estrutura)}
               </h3>
               <p className="text-xs text-slate-500">
-                Morador: <strong>{itemModalDossie.moradores?.nome || 'Destinatário não identificado'}</strong> • Telefone: {itemModalDossie.moradores?.telefone || 'S/ Tel'} • Código: <strong>{itemModalDossie.codigo_barras || 'S/ Rastreio'}</strong>
+                Morador: <strong>{itemModalDossie.moradores?.nome || itemModalDossie.destinatario || 'Destinatário não identificado'}</strong> • Telefone: {itemModalDossie.moradores?.telefone || 'S/ Tel'} • Código: <strong>{itemModalDossie.codigo_barras || itemModalDossie.codigo_rastreio || 'S/ Rastreio'}</strong>
               </p>
             </div>
 
@@ -4826,7 +4980,7 @@ export default function Encomendas({ usuarioLogado }: EncomendasProps) {
                   <div className="p-2.5 bg-white rounded-xl border border-slate-200">
                     <span className="text-[10px] font-bold text-purple-700 uppercase block">1. Entrada no Posto</span>
                     <strong className="text-slate-900 text-xs block">{new Date(itemModalDossie.created_at).toLocaleString('pt-BR')}</strong>
-                    <span className="text-[10px] text-slate-500">Lote: {itemModalDossie.lotes_re?.codigo || 'RE Portaria'}</span>
+                    <span className="text-[10px] text-slate-500">Lote: {itemModalDossie.lotes_re?.codigo_re || itemModalDossie.lotes_re?.codigo || 'RE Portaria'}</span>
                   </div>
 
                   <div className="p-2.5 bg-white rounded-xl border border-slate-200">

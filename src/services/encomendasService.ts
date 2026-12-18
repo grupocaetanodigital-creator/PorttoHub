@@ -193,7 +193,12 @@ export function enriquecerEncomendaComMorador(
     codigo_barras: item.codigo_barras || item.codigo_rastreio || '',
     codigo_rastreio: item.codigo_rastreio || item.codigo_barras || '',
     foto_etiqueta: item.foto_etiqueta || item.foto_etiqueta_url || '',
-    operador_baixa: item.operador_baixa || item.operador_baixa_nome || '',
+    foto_etiqueta_url: item.foto_etiqueta_url || item.foto_etiqueta || '',
+    foto_retirada_url: item.foto_retirada_url || item.foto_retirada || '',
+    foto_comprovante_url: item.foto_comprovante_url || item.assinatura_url || '',
+    data_retirada: item.data_retirada || item.data_hora_retirada || null,
+    operador_baixa: item.operador_baixa || item.operador_baixa_nome || item.operador_baixa_id || '',
+    operador_baixa_id: item.operador_baixa_id || item.operador_baixa_nome || item.operador_baixa || '',
     moradores: moradorEnriquecido,
     lotes_re: lote ? { operador_id: lote.operador_id, codigo_re: lote.codigo_re } : (item.lotes_re || null)
   };
